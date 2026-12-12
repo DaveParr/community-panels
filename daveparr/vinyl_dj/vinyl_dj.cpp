@@ -1,4 +1,3 @@
-
 /*
 @Name: Vinyl DJ
 @Author: DaveParr
@@ -8,15 +7,17 @@
 @Discussion: https://github.com/plinkysynth/community-panels/issues
 
 A spinning record fills the pad grid and drives the clock out at a set BPM. Audio in is
-recorded continuously into PSRAM, and the record plays that buffer back.
+recorded into PSRAM while the clock runs, and the record plays that buffer back.
 
   Press and hold   the record slows with pressure and the clock stops with it.
-  Swipe backwards  plays the buffer in reverse. The clock stays stopped.
+  Swipe backwards  plays the buffer in reverse. The clock and recording stay stopped.
   Swipe forwards   plays through the buffer faster until it catches the live input,
                    then the clock speeds up with the swipe.
-  Let go           the record spins back up to speed and the clock returns to the set BPM.
+  Let go           the record spins back up to speed; the clock restarts when the playhead is at live.
 
-Bottom left: BPM down, BPM up. Bottom right: LIVE (jump the playhead back to live input).
+The clock only runs, and the buffer only records, while the playhead is at live input.
+Bottom left: BPM down, BPM up, clock-out rate (x1, x2, x4, x8 pulses per beat; default x4).
+Bottom right: LIVE (jump the playhead to live input).
 Top row: how far behind live the playhead is (full bar = whole buffer).
 */
 #define PANEL_PAD_COLOR BLUE
@@ -30,7 +31,6 @@ struct vinyl_dj : panel_t {
   static constexpr float MAX_SPEED = 4.f;       // fastest push or reverse swipe, in multiples of normal
   static constexpr int LAG_MIN = 4;             // playhead never closer than this to the write head (frames)
   static constexpr int OLD_MARGIN = 80;         // playhead stays this far inside the oldest data: a whole block (64) is written before it reads, plus interpolation taps
-  static constexpr float CATCH_BOOST = 0.5f;    // extra speed while a released record drifts back to live (1.5x)
   static constexpr int CATCH_FRAMES = 128;      // lag below this: caught up
   static constexpr uint32_t CATCH_LO = 256;     // lag below this: clock follows the push fully
   static constexpr uint32_t CATCH_HI = 2048;    // lag above this: clock stays at the set BPM
@@ -41,12 +41,12 @@ struct vinyl_dj : panel_t {
   volatile uint32_t lag_frames = 0;  // how far the playhead is behind live input
   volatile bool live_req = false;
   volatile bool rec_on = true;       // buffer records only while the clock runs
-  volatile bool released = false;    // finger is off the record and it is back at normal speed
 
   // ---- clock (sequence context) --------------------------------------------------------------
   float base_bpm = 120.f;
   float last_bpm = 0.f;
   bool clock_running = true;
+  int clk_mult = 4;     // clock-out pulses per beat: the system's PPQN-1 pulse train is run at this multiple
   bool behind = false;  // playhead is behind live: clock held stopped
 
   // ---- UI -------------------------------------------------------------------------------------
@@ -79,7 +79,6 @@ struct vinyl_dj : panel_t {
     cmd_speed = speed = 1.f;
     lag_frames = 0;
     live_req = false;
-    released = false;
     rec_on = true;
     ux = 1.f;
     uy = 0.f;
@@ -87,6 +86,7 @@ struct vinyl_dj : panel_t {
     finger_w = 0.f;
     clock_running = true;
     behind = false;
+    clk_mult = 4;
     last_bpm = 0.f;
     if (n >= 16384) {
       mask = n - 1;
@@ -141,7 +141,7 @@ struct vinyl_dj : panel_t {
     clock_running = run;
     rec_on = run;  // the buffer is tape: it stops when the clock stops
     // Drive the clock-out jack from the transport phase (the system pulses it at its own clock-out PPQN).
-    set_cv_clock_out_from_clock_phase(is_transport_playing(), get_clock_phase());
+    set_cv_clock_out_from_clock_phase(is_transport_playing(), get_clock_phase() * clk_mult);
   }
 
   // ---- touch, record physics, LEDs -----------------------------------------------------------
@@ -198,7 +198,6 @@ struct vinyl_dj : panel_t {
     had_touch = touching;
     speed = clampf(speed, -MAX_SPEED, MAX_SPEED);
     cmd_speed = speed;
-    released = !touching && speed > 0.95f;
 
     // rotate the spoke marker
     float d = speed * NOM_RAD_S * dt;
@@ -236,6 +235,10 @@ struct vinyl_dj : panel_t {
       bpm_hold_us = bpm_repeat_us = 0;
     }
     if (get_touch_pressed(15, 15)) live_req = true;
+    if (get_touch_pressed(2, 15)) {  // cycle the clock-out rate: 1, 2, 4, 8 pulses per beat
+      clk_mult = clk_mult >= 8 ? 1 : clk_mult * 2;
+      bpm_show_us = 1200000;
+    }
     if (bpm_show_us > 0) bpm_show_us -= delta_time_us;
 
     // record colour shows the state
@@ -288,13 +291,14 @@ struct vinyl_dj : panel_t {
     // controls
     set_led(0, 15, get_touch_down(0, 15) ? WHITE : rgb(4, 4, 8));
     set_led(1, 15, get_touch_down(1, 15) ? WHITE : rgb(4, 4, 8));
+    set_led(2, 15, get_touch_down(2, 15) ? WHITE : rgb(8, 4, 0));
     set_led(15, 15, get_touch_down(15, 15) ? WHITE : rgb(0, 8, 3));
 
     if (bpm_show_us > 0) {
       char s[8];
       snprintf(s, sizeof(s), "%d", (int)(base_bpm + 0.5f));
       leds_draw_string_centered(8, 6, FONT_4, WHITE, s, true);
-      snprintf(s, sizeof(s), "P%d", (int)get_cv_clock_out_ppqn());  // clock-out pulses per quarter note
+      snprintf(s, sizeof(s), "x%d", clk_mult);  // clock-out pulses per beat
       leds_draw_string_centered(8, 11, FONT_4, rgb(0, 20, 8), s, true);
     }
   }
@@ -322,13 +326,10 @@ struct vinyl_dj : panel_t {
       pos_q16 = (w0 - LAG_MIN) * 65536;
     }
     const float s0 = dsp_speed, s1 = cmd_speed;
-    const bool catching = released;
     dsp_speed = s1;
     for (int i = 0; i < BLOCK_SIZE; ++i) {
       float s = s0 + (s1 - s0) * ((float)(i + 1) * (1.f / (float)BLOCK_SIZE));
       int64_t now = rec ? w0 + i : w0;  // write head: frozen while not recording
-      // After release the playhead drifts back to live instead of staying wherever it was left.
-      if (catching && ((now - LAG_MIN) * 65536 - pos_q16) > (int64_t)CATCH_FRAMES * 65536) s += CATCH_BOOST;
       pos_q16 += (int64_t)(s * 65536.f);
       int64_t oldest = now - cap + OLD_MARGIN;
       if (oldest < 0) oldest = 0;
