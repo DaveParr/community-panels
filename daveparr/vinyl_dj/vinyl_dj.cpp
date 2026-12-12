@@ -16,6 +16,7 @@ recorded into PSRAM while the clock runs, and the record plays that buffer back.
   Let go           the record spins back up to speed; the clock restarts when the playhead is at live.
 
 The clock only runs, and the buffer only records, while the playhead is at live input.
+Stopping is immediate; the restart waits for the next clock-out pulse edge so buffer and pulses start together.
 Bottom left: BPM down, BPM up, clock-out rate (x1, x2, x4, x8 pulses per beat; default x4).
 Bottom right, right to left: PLAY/LIVE (release stop, jump to live input), STOP (toggle the motor),
 CLEAR (wipe the buffer), TAP (tap tempo). The BPM and rate pads blink with the clock.
@@ -50,6 +51,8 @@ struct vinyl_dj : panel_t {
   float last_bpm = 0.f;
   bool clock_running = true;
   int clk_mult = 4;     // clock-out pulses per beat: the system's PPQN-1 pulse train is run at this multiple
+  bool restart_pending = false;  // waiting for the next pulse edge to restart the clock
+  uint32_t restart_idx = 0;
   bool behind = false;  // playhead is behind live: clock held stopped
 
   // ---- UI -------------------------------------------------------------------------------------
@@ -94,6 +97,7 @@ struct vinyl_dj : panel_t {
     finger_w = 0.f;
     clock_running = true;
     behind = false;
+    restart_pending = false;
     clk_mult = 4;
     last_bpm = 0.f;
     if (n >= 16384) {
@@ -142,12 +146,30 @@ struct vinyl_dj : panel_t {
         set_tempo_bpm(bpm, true);
         last_bpm = bpm;
       }
-      if (is_transport_stopped()) start_transport();
-    } else if (!is_transport_stopped()) {
-      stop_transport();
+      if (is_transport_stopped()) {
+        // Restart on a pulse boundary: wait for the free-running clock (it keeps moving while stopped) to cross
+        // the next pulse edge, put the transport phase on a pulse edge, then start. Recording starts with it,
+        // so the buffer and the clock-out pulses begin together.
+        const uint32_t unit = 65536u / (uint32_t)clk_mult;
+        const uint32_t idx = freerunning_clock_32bit() / unit;
+        if (!restart_pending) {
+          restart_pending = true;
+          restart_idx = idx;
+        } else if (idx != restart_idx) {
+          restart_pending = false;
+          const int64_t u = (int64_t)unit;
+          seek_transport_phase(((get_clock_phase() + u - 1) / u) * u);
+          start_transport();
+        }
+      } else {
+        restart_pending = false;
+      }
+    } else {
+      restart_pending = false;
+      if (!is_transport_stopped()) stop_transport();  // stopping is immediate: it must feel like a hand on the record
     }
     clock_running = run;
-    rec_on = run;  // the buffer is tape: it stops when the clock stops
+    rec_on = run && !is_transport_stopped();  // the buffer is tape: it records only while the clock runs
     // Drive the clock-out jack from the transport phase (the system pulses it at its own clock-out PPQN).
     set_cv_clock_out_from_clock_phase(is_transport_playing(), get_clock_phase() * clk_mult);
   }
