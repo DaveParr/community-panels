@@ -17,7 +17,7 @@ A custom panel for the Plinky 12. A virtual record fills the pad grid, drives th
 
 The clock only runs, and the buffer only records, while the playhead is at live input. While it is behind live (playing buffered audio) both are stopped, and they restart once the playhead reaches live at normal speed or you press LIVE. The audio in is not passed through; you hear only the buffer.
 
-Bottom-left pads: BPM down and up (hold to repeat, 40 to 240), then a pad that cycles the clock-out rate (x1, x2, x4, x8 pulses per beat, default x4; the value shows under the BPM). Bottom-right pad: LIVE, jumps the playhead back to live input. Top row: how far behind live the playhead is.
+Bottom-left pads: BPM down and up (hold to repeat, 40 to 240). Bottom-right pads, right to left: LIVE (play, jumps the playhead back to live input), STOP (toggles the motor), CLEAR (wipes the buffer), TAP (tap tempo). Top row: how far behind live the playhead is. After letting go the record plays at exactly normal speed and the playhead reaches the frozen write head, or press LIVE to jump. The BPM pads blink on every beat and the purple rate pad on every clock-out pulse; the rate shows under the BPM as xN.
 
 The buffer is up to 4 MiB of PSRAM (32.8 s of stereo at 32 kHz). Without PSRAM it runs as a clock only.
 

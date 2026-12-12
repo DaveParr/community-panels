@@ -17,7 +17,8 @@ recorded into PSRAM while the clock runs, and the record plays that buffer back.
 
 The clock only runs, and the buffer only records, while the playhead is at live input.
 Bottom left: BPM down, BPM up, clock-out rate (x1, x2, x4, x8 pulses per beat; default x4).
-Bottom right: LIVE (jump the playhead to live input).
+Bottom right, right to left: PLAY/LIVE (release stop, jump to live input), STOP (toggle the motor),
+CLEAR (wipe the buffer), TAP (tap tempo). The BPM and rate pads blink with the clock.
 Top row: how far behind live the playhead is (full bar = whole buffer).
 */
 #define PANEL_PAD_COLOR BLUE
@@ -40,6 +41,8 @@ struct vinyl_dj : panel_t {
   volatile float cmd_speed = 1.f;    // record speed: 1 normal, 0 stopped, negative reverse
   volatile uint32_t lag_frames = 0;  // how far the playhead is behind live input
   volatile bool live_req = false;
+  volatile bool clear_req = false;   // wipe the buffer: write head and playhead back to zero
+  bool deck_stopped = false;         // STOP pad: motor off, the record coasts to a halt and stays there
   volatile bool rec_on = true;       // buffer records only while the clock runs
 
   // ---- clock (sequence context) --------------------------------------------------------------
@@ -55,6 +58,8 @@ struct vinyl_dj : panel_t {
   bool had_touch = false;
   float prev_x = 0.f, prev_y = 0.f;  // finger centroid relative to the centre, previous frame
   float finger_w = 0.f;              // smoothed finger angular velocity, rad/s, clockwise positive
+  int clear_flash_us = 0;
+  volatile int tap_wait_us = 0;      // after a tap: leave the tempo alone while the system applies it
   int bpm_hold_us = 0, bpm_repeat_us = 0, bpm_show_us = 0;
 
   // ---- DSP ------------------------------------------------------------------------------------
@@ -79,6 +84,9 @@ struct vinyl_dj : panel_t {
     cmd_speed = speed = 1.f;
     lag_frames = 0;
     live_req = false;
+    clear_req = false;
+    tap_wait_us = 0;
+    deck_stopped = false;
     rec_on = true;
     ux = 1.f;
     uy = 0.f;
@@ -130,7 +138,7 @@ struct vinyl_dj : panel_t {
     bool run = clock_running ? (ratio >= min_ratio) : (ratio >= min_ratio * 1.15f);
     if (run) {
       float bpm = base_bpm * ratio;
-      if (fabsf(bpm - last_bpm) > 0.05f) {
+      if (tap_wait_us == 0 && fabsf(bpm - last_bpm) > 0.05f) {
         set_tempo_bpm(bpm, true);
         last_bpm = bpm;
       }
@@ -150,6 +158,22 @@ struct vinyl_dj : panel_t {
   void bpm_step(int dir) {
     base_bpm = clampf(base_bpm + (float)dir, 40.f, 240.f);
     bpm_show_us = 1200000;
+  }
+
+  // Flash brightness 0..20, brightest at the start of a beat (phase 0) and fading over the first quarter.
+  static int flash(int frac_q16) {
+    return frac_q16 < 16384 ? (20 * (16384 - frac_q16)) / 16384 : 0;
+  }
+
+  // Of the pads x0..x1 in the bottom row that were pressed this frame, the one with the highest pressure, or -1.
+  static int strongest_new_pad(int x0, int x1) {
+    int best = -1, bp = 0;
+    for (int x = x0; x <= x1; ++x) {
+      if (!get_touch_pressed(x, 15)) continue;
+      int p = get_touch_pressure_xy(x, 15);
+      if (best < 0 || p > bp) best = x, bp = p;
+    }
+    return best;
   }
 
   void update_record(float dt, bool read_touch) {
@@ -193,7 +217,7 @@ struct vinyl_dj : panel_t {
       speed += (target - speed) * dt / (0.03f + dt);
     } else {
       finger_w = 0.f;
-      speed += (1.f - speed) * dt / (0.30f + dt);  // motor spins the record back up
+      speed += ((deck_stopped ? 0.f : 1.f) - speed) * dt / (0.30f + dt);  // motor spins the record back up (or down when stopped)
     }
     had_touch = touching;
     speed = clampf(speed, -MAX_SPEED, MAX_SPEED);
@@ -216,9 +240,13 @@ struct vinyl_dj : panel_t {
     if (!page0) return;
 
     // BPM pads (bottom left) and LIVE pad (bottom right)
+    // Neighbouring pads in the bottom row pick up each other's pressure, so one finger can register on two.
+    // Only the pad with the strongest pressure among those that went down this frame counts.
+    const int hit = strongest_new_pad(12, 15);
+    const int hit_l = strongest_new_pad(0, 2);
     int dir = get_touch_down(0, 15) ? -1 : (get_touch_down(1, 15) ? 1 : 0);
     if (dir) {
-      if (get_touch_pressed(0, 15) || get_touch_pressed(1, 15)) {
+      if (hit_l == 0 || hit_l == 1) {
         bpm_step(dir);
         bpm_hold_us = bpm_repeat_us = 0;
       } else {
@@ -234,16 +262,41 @@ struct vinyl_dj : panel_t {
     } else {
       bpm_hold_us = bpm_repeat_us = 0;
     }
-    if (get_touch_pressed(15, 15)) live_req = true;
-    if (get_touch_pressed(2, 15)) {  // cycle the clock-out rate: 1, 2, 4, 8 pulses per beat
+    if (hit == 15) {                                                  // PLAY: release STOP and go back to live input
+      live_req = true;
+      deck_stopped = false;
+    }
+    if (hit == 14) deck_stopped = !deck_stopped;      // STOP: toggle the motor
+    if (hit == 13) {                                                  // CLEAR: wipe the buffer, restart at live
+      clear_req = true;
+      deck_stopped = false;
+      clear_flash_us = 350000;
+    }
+    if (hit == 12) {                                                  // TAP: tap tempo sets the BPM
+      on_clock_tap();
+      tap_wait_us = 250000;  // on_sequence must not overwrite the tapped tempo; it is read back below
+    }
+    if (hit_l == 2) {  // cycle the clock-out rate: 1, 2, 4, 8 pulses per beat
       clk_mult = clk_mult >= 8 ? 1 : clk_mult * 2;
       bpm_show_us = 1200000;
     }
     if (bpm_show_us > 0) bpm_show_us -= delta_time_us;
+    if (clear_flash_us > 0) clear_flash_us -= delta_time_us;
+    if (tap_wait_us > 0) {
+      tap_wait_us -= delta_time_us;
+      if (tap_wait_us <= 0) {
+        tap_wait_us = 0;
+        base_bpm = clampf(get_tempo_bpm(), 40.f, 240.f);  // adopt what the taps set
+        last_bpm = 0.f;
+        bpm_show_us = 1200000;
+      }
+    }
 
     // record colour shows the state
     int hr, hg, hb;  // spoke colour
-    if (speed < -0.05f) {
+    if (deck_stopped && speed < 0.1f) {
+      hr = 31, hg = 0, hb = 0;
+    } else if (speed < -0.05f) {
       hr = 24, hg = 0, hb = 31;
     } else if (speed < 0.1f) {
       hr = 31, hg = 0, hb = 0;
@@ -284,22 +337,31 @@ struct vinyl_dj : panel_t {
     int lit = (int)(16.f * (float)lag_frames / (float)(cap > 0 ? cap : 1) + 0.999f);
     if (lag_frames < 2048) lit = 0;
     for (int x = 0; x < 16; ++x) {
-      if (x < lit) set_led(x, 0, rgb(20, 8, 0));
+      if (clear_flash_us > 0) set_led(x, 0, WHITE);  // CLEAR confirmation: the whole top row flashes
+      else if (x < lit) set_led(x, 0, rgb(20, 8, 0));
       else if (x == 0) set_led(x, 0, rgb(0, 6, 2));
     }
 
     // controls
-    set_led(0, 15, get_touch_down(0, 15) ? WHITE : rgb(4, 4, 8));
-    set_led(1, 15, get_touch_down(1, 15) ? WHITE : rgb(4, 4, 8));
-    set_led(2, 15, get_touch_down(2, 15) ? WHITE : rgb(8, 4, 0));
-    set_led(15, 15, get_touch_down(15, 15) ? WHITE : rgb(0, 8, 3));
+    // The BPM pads blink on every beat and the rate pad blinks on every clock-out pulse, while the clock runs.
+    int64_t ph = get_clock_phase();
+    bool run = is_transport_playing();
+    int beat_fl = run ? flash((int)(ph & 0xffff)) : 0;
+    int pulse_fl = run ? flash((int)((ph * clk_mult) & 0xffff)) : 0;
+    set_led(0, 15, get_touch_down(0, 15) ? WHITE : rgb(4 + beat_fl / 3, 4 + beat_fl / 2, 8 + beat_fl));
+    set_led(1, 15, get_touch_down(1, 15) ? WHITE : rgb(4 + beat_fl / 3, 4 + beat_fl / 2, 8 + beat_fl));
+    set_led(2, 15, get_touch_down(2, 15) ? WHITE : rgb(8 + pulse_fl, 0, 12 + pulse_fl));  // purple
+    set_led(15, 15, get_touch_down(15, 15) ? WHITE : rgb(0, 8, 3));                          // PLAY
+    set_led(14, 15, get_touch_down(14, 15) ? WHITE : (deck_stopped ? rgb(24, 0, 0) : rgb(8, 0, 0)));  // STOP
+    set_led(13, 15, get_touch_down(13, 15) ? WHITE : rgb(8, 5, 0));                          // CLEAR
+    set_led(12, 15, get_touch_down(12, 15) ? WHITE : rgb(4 + beat_fl / 3, 4 + beat_fl / 2, 8 + beat_fl));  // TAP
 
     if (bpm_show_us > 0) {
       char s[8];
       snprintf(s, sizeof(s), "%d", (int)(base_bpm + 0.5f));
       leds_draw_string_centered(8, 6, FONT_4, WHITE, s, true);
       snprintf(s, sizeof(s), "x%d", clk_mult);  // clock-out pulses per beat
-      leds_draw_string_centered(8, 11, FONT_4, rgb(0, 20, 8), s, true);
+      leds_draw_string_centered(8, 11, FONT_4, rgb(16, 0, 24), s, true);  // purple, same as the rate pad
     }
   }
 
@@ -314,6 +376,12 @@ struct vinyl_dj : panel_t {
   bool on_dsp(const int16_t *in, int16_t *out, mix_buffers_t *mix_buffers_out) override {
     stereo16_t *b = buf;
     if (!b) return panel_t::on_dsp(in, out, mix_buffers_out);
+    if (clear_req) {
+      clear_req = false;
+      wabs = 0;
+      pos_q16 = 0;
+      gain = 0.f;
+    }
     const uint32_t m = mask;
     const int64_t w0 = wabs;
     const bool rec = rec_on;
